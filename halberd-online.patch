@@ -1,0 +1,871 @@
+diff --git a/Host Online.bat b/Host Online.bat
+new file mode 100644
+index 0000000..0e5d440
+--- /dev/null
++++ b/Host Online.bat	
+@@ -0,0 +1,5 @@
++@echo off
++cd /d "%~dp0"
++echo Waiting for your friend. The game window opens once they connect.
++halberd-recomp.exe --host 7464
++pause
+diff --git a/Join Online.bat b/Join Online.bat
+new file mode 100644
+index 0000000..f3fd196
+--- /dev/null
++++ b/Join Online.bat	
+@@ -0,0 +1,5 @@
++@echo off
++cd /d "%~dp0"
++set /p ADDR=Host IP address: 
++halberd-recomp.exe --join "%ADDR%:7464"
++pause
+diff --git a/ONLINE.md b/ONLINE.md
+new file mode 100644
+index 0000000..e0f076d
+--- /dev/null
++++ b/ONLINE.md
+@@ -0,0 +1,23 @@
++# Online play (experimental, two players)
++
++Both players run the same build, each with their own US ROM. Only button
++presses and, at the start, the host's save cross the network.
++
++## Play
++1. Host: forward TCP port 7464 to your PC, allow the program in Windows
++   Firewall, run `Host Online.bat` and give your friend your public IP.
++2. Friend: run `Join Online.bat` and type that address.
++3. The game windows open once connected. The host is player 1. The friend
++   presses START in a level to join as player 2.
++
++Put both .bat files next to `halberd-recomp.exe`.
++
++## Rules
++- Do not change settings or enable patches during a session.
++- "DESYNC" in halberd.log means the two games stopped matching. Restart both.
++- The host's progress is saved in the data folder under `netplay-host`
++  (copied from your solo save the first time).
++- Input lag is 4 game updates. The host can change it: `--net-delay 8`
++  for a distant friend.
++- The connection is not encrypted and has no password: the first matching
++  program to connect is accepted. Remove the port forward when you are done.
+diff --git a/recomp/CMakeLists.txt b/recomp/CMakeLists.txt
+index 7004950..788ac30 100644
+--- a/recomp/CMakeLists.txt
++++ b/recomp/CMakeLists.txt
+@@ -252,6 +252,8 @@ add_executable(halberd-recomp
+     src/frame_margins.cpp
+     src/menu_widescreen.cpp
+     src/input.cpp
++    src/netplay.cpp
++    src/netplay_game.cpp
+     src/input_script.cpp
+     src/test_aids.cpp
+     src/rom_picker.cpp
+@@ -529,3 +531,7 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
+     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/dist/halberd-recomp.png"
+             DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps")
+ endif()
++
++if (WIN32)
++    target_link_libraries(halberd-recomp PRIVATE ws2_32)  # src/netplay.cpp
++endif()
+diff --git a/recomp/src/game_code.cpp b/recomp/src/game_code.cpp
+index 80c2517..f0ab701 100644
+--- a/recomp/src/game_code.cpp
++++ b/recomp/src/game_code.cpp
+@@ -213,7 +213,6 @@ constexpr EntryHook kEntryHooks[] = {
+     {"dma_overlay_load", hook_dma_overlay_load},
+     {"game_tick", hook_test_attach},  // HALBERD_TEST_* aids (test_aids.cpp)
+     {"func_800F61A0", halberd::coop_frame},  // a level frame, before its objects update (coop.cpp)
+-    {"func_80003DC0", halberd::input_sync_game_ports},  // the game's players from its ports, each frame (input.cpp)
+     {"func_80170D88_ovl3", hook_infinite_flight},       // puffed-up Kirby, each frame (above)
+     {"fatal_printf", hook_fatal_printf},  // (above)
+     {"func_80000510", halberd::achievements_frame},  // gtlMain's stack check: once per game update (achievements.cpp)
+@@ -238,6 +237,8 @@ void around_cutscene(uint8_t* rdram, recomp_context* ctx, recomp_func_t* origina
+     halberd::set_cutscene_playing(false);
+ }
+ constexpr Wrap kWraps[] = {
++    // the game's players from its ports, each frame (input.cpp, netplay_game.cpp)
++    {"func_80003DC0", nullptr, halberd::netplay_around_players},
+     {"func_80154D60_ovl6", nullptr, around_cutscene},  // a cutscene plays
+     {"func_80159A54_ovl4", halberd_test_warp_world, nullptr},  // HALBERD_WARP
+     {"func_8015531C_ovl4", halberd_test_warp_level, nullptr},
+diff --git a/recomp/src/halberd.hpp b/recomp/src/halberd.hpp
+index 9313a83..dd12cd5 100644
+--- a/recomp/src/halberd.hpp
++++ b/recomp/src/halberd.hpp
+@@ -45,12 +45,23 @@ namespace halberd {
+         uint64_t quit_after_frames = 0;                 // --quit-after-frames / HALBERD_QUIT_AFTER_FRAMES
+         std::optional<bool> fullscreen;                 // --fullscreen / --windowed (else settings.toml)
+         std::filesystem::path settings_path;            // --settings (else <data dir>/settings.toml)
++        bool net_host = false;                          // --host [PORT]
++        std::string net_join;                           // --join ADDRESS[:PORT]
++        uint16_t net_port = 7464;
++        int net_delay = 4;                              // --net-delay (host only)
+     };
+ 
+     Options& options();
+     std::filesystem::path executable_dir();
+     std::filesystem::path default_data_dir();
+ 
++    // ------------------------------------------------------------ netplay_game.cpp
++    // Connects, and makes both PCs' settings and saves the same. Main thread,
++    // after the game code is built, before it starts.
++    bool netplay_setup(std::string& error);
++    // In place of func_80003DC0 (a Wrap in game_code.cpp).
++    void netplay_around_players(uint8_t* rdram, recomp_context* ctx, recomp_func_t* original);
++
+     // ------------------------------------------------------------ rom_picker.cpp
+     // Message boxes for a player who started the program by double-clicking.
+     // Off in unattended runs (scripted input, test pads, a frame limit,
+@@ -260,6 +271,10 @@ namespace halberd {
+     bool input_get_player(int player, uint16_t* buttons, float* x, float* y);
+     // A port's buttons whether or not the game counts it (co-op's log).
+     uint16_t input_port_buttons(int port);
++    // Online play (netplay_game.cpp): this PC's controls, all ports merged,
++    // and the inputs both PCs agreed on, which the game is given instead.
++    void input_net_local(uint16_t* buttons, float* x, float* y);
++    void input_net_set(int player, uint16_t buttons, float x, float y);
+     // VIs counted by input_on_vi (the clock of the scripted inputs).
+     uint64_t input_game_frames();
+ 
+diff --git a/recomp/src/input.cpp b/recomp/src/input.cpp
+index 5c04f86..f70dd23 100644
+--- a/recomp/src/input.cpp
++++ b/recomp/src/input.cpp
+@@ -40,6 +40,7 @@
+ 
+ #include "halberd.hpp"
+ #include "menu.hpp"
++#include "netplay.hpp"
+ #include "settings.hpp"
+ 
+ namespace {
+@@ -64,6 +65,9 @@ struct Snapshot {
+ };
+ std::mutex g_snapshot_mutex;
+ std::array<Snapshot, kPorts> g_snapshot;
++// Online play, both guarded by g_snapshot_mutex.
++Snapshot g_net_local;
++std::array<Snapshot, kPorts> g_net;
+ 
+ std::atomic<uint64_t> g_game_frames{0};
+ 
+@@ -170,6 +174,7 @@ void sync_game_ports(uint8_t* rdram) {
+ // count too (an older menu wrote connected_ports = 2, which shut players
+ // 3-4 out of co-op).
+ int connected_mask() {
++    if (halberd::netplay::active()) return 0b11;  // the same two players on both PCs
+     const int fixed = halberd::settings().connected_ports;
+     std::lock_guard lock{g_pads_mutex};
+     int now = in_use_mask_locked();
+@@ -505,9 +510,35 @@ void halberd::input_poll() {
+     }
+ 
+     std::lock_guard lock{g_snapshot_mutex};
++    if (halberd::netplay::active()) {
++        // Any local device plays this PC's Kirby; the game sees the agreed inputs.
++        Snapshot mine;
++        for (const Snapshot& p : snap) {
++            mine.buttons |= p.buttons;
++            if (std::fabs(p.x) > std::fabs(mine.x)) mine.x = p.x;
++            if (std::fabs(p.y) > std::fabs(mine.y)) mine.y = p.y;
++        }
++        g_net_local = mine;
++        g_snapshot = g_net;
++        return;
++    }
+     g_snapshot = snap;
+ }
+ 
++void halberd::input_net_local(uint16_t* buttons, float* x, float* y) {
++    std::lock_guard lock{g_snapshot_mutex};
++    *buttons = g_net_local.buttons;
++    *x = g_net_local.x;
++    *y = g_net_local.y;
++}
++
++void halberd::input_net_set(int player, uint16_t buttons, float x, float y) {
++    if (player < 0 || player >= kPorts) return;
++    std::lock_guard lock{g_snapshot_mutex};
++    g_net[player] = {buttons, x, y};
++    g_snapshot[player] = g_net[player];
++}
++
+ namespace {
+ // Co-op (coop.cpp): when player 2-4 carries on as the game's player, its
+ // controller and player 1's trade places.
+@@ -574,6 +605,10 @@ bool halberd::input_get(int controller_num, uint16_t* buttons, float* x, float*
+ 
+ void halberd::input_set_rumble(int controller_num, bool on) {
+     controller_num = player_port(controller_num);
++    if (netplay::active()) {  // this PC's player rumbles this PC's first port
++        if (controller_num != (netplay::is_host() ? 0 : 1)) return;
++        controller_num = settings().keyboard_port == 1 ? 1 : 0;  // (the first controller)
++    }
+     const double strength = settings().rumble / 100.0;
+     std::lock_guard lock{g_pads_mutex};
+     for (Pad& pad : g_pads) {
+diff --git a/recomp/src/main.cpp b/recomp/src/main.cpp
+index 50f94b6..591ce8a 100644
+--- a/recomp/src/main.cpp
++++ b/recomp/src/main.cpp
+@@ -13,6 +13,7 @@
+ // does the per-platform window handle in native_window_handle().
+ 
+ #include <atomic>
++#include <cctype>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdio>
+@@ -163,6 +164,20 @@ bool parse_args(int argc, char** argv, int& exit_now) {
+             const char* v = need_value("--quit-after-frames");
+             if (v == nullptr) return false;
+             opt.quit_after_frames = std::strtoull(v, nullptr, 10);
++        } else if (a == "--host") {
++            opt.net_host = true;
++            if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
++                opt.net_port = static_cast<uint16_t>(std::atoi(argv[++i]));
++            }
++        } else if (a == "--join") {
++            if (i + 1 < argc) opt.net_join = argv[++i];
++            const auto colon = opt.net_join.rfind(':');
++            if (colon != std::string::npos) {
++                opt.net_port = static_cast<uint16_t>(std::atoi(opt.net_join.c_str() + colon + 1));
++                opt.net_join.resize(colon);
++            }
++        } else if (a == "--net-delay") {
++            if (i + 1 < argc) opt.net_delay = std::atoi(argv[++i]);
+         } else if (a == "--data-dir") {
+             const char* v = need_value("--data-dir");
+             if (v == nullptr) return false;
+@@ -203,6 +218,9 @@ bool parse_args(int argc, char** argv, int& exit_now) {
+     }
+     if (opt.data_dir.empty()) {
+         opt.data_dir = halberd::default_data_dir();
++        // Online play keeps its own saves and settings, apart from solo play's.
++        if (opt.net_host) opt.data_dir /= "netplay-host";
++        if (!opt.net_join.empty()) opt.data_dir /= "netplay-join";
+     }
+     if (opt.settings_path.empty()) {
+         opt.settings_path = opt.data_dir / "settings.toml";
+@@ -1370,6 +1388,15 @@ int main(int argc, char** argv) {
+                 opt.renderer_test_seconds);
+     }
+ 
++    if (g_game_pending && (opt.net_host || !opt.net_join.empty())) {
++        std::string net_why;
++        if (!halberd::netplay_setup(net_why)) {
++            fprintf(stderr, "halberd-recomp: online play: %s\n", net_why.c_str());
++            halberd::show_error("Online play could not start.\n\n" + net_why);
++            return 4;
++        }
++    }
++
+     halberd::input_init();
+     halberd::audio_init(halberd::have_audio_microcode());
+     halberd::audio_set_volume(static_cast<float>(settings.volume / 100.0));
+diff --git a/recomp/src/netplay.cpp b/recomp/src/netplay.cpp
+new file mode 100644
+index 0000000..25aa0c3
+--- /dev/null
++++ b/recomp/src/netplay.cpp
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// See netplay.hpp.
++
++#include "netplay.hpp"
++
++#include <chrono>
++#include <cstring>
++#include <deque>
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#else
++#include <arpa/inet.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++namespace halberd::netplay {
++namespace {
++
++#ifdef _WIN32
++using Socket = SOCKET;
++constexpr Socket kNone = INVALID_SOCKET;
++void close_socket(Socket s) { closesocket(s); }
++bool startup() {
++    static const bool ok = [] {
++        WSADATA d;
++        return WSAStartup(MAKEWORD(2, 2), &d) == 0;
++    }();
++    return ok;
++}
++constexpr int kSendFlags = 0;
++#else
++using Socket = int;
++constexpr Socket kNone = -1;
++void close_socket(Socket s) { ::close(s); }
++bool startup() { return true; }
++#ifdef MSG_NOSIGNAL
++constexpr int kSendFlags = MSG_NOSIGNAL;
++#else
++constexpr int kSendFlags = 0;
++#endif
++#endif
++
++using Clock = std::chrono::steady_clock;
++
++constexpr uint32_t kMagic = 0x4B36344E;  // "K64N"
++constexpr uint32_t kProtocol = 1;
++constexpr uint32_t kMaxSave = 0x20000;
++constexpr size_t kPacket = 12;  // tick u32, buttons u16, x, y, hash u32
++
++Socket g_sock = kNone;
++bool g_host = false;
++uint32_t g_delay = 0;
++uint32_t g_tick = 0;
++std::deque<Input> g_local;     // inputs for ticks g_tick .. g_tick + delay
++std::deque<uint32_t> g_hashes; // own state hashes not yet compared
++
++Clock::time_point after_ms(int ms) { return Clock::now() + std::chrono::milliseconds(ms); }
++
++bool wait_readable(Socket s, Clock::time_point until) {
++    auto left = std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()).count();
++    if (left < 0) left = 0;
++    timeval tv{};
++    tv.tv_sec = static_cast<long>(left / 1000000);
++    tv.tv_usec = static_cast<long>(left % 1000000);
++    fd_set set;
++    FD_ZERO(&set);
++    FD_SET(s, &set);
++    return select(static_cast<int>(s) + 1, &set, nullptr, nullptr, &tv) > 0;
++}
++
++bool send_all(const void* data, size_t n) {
++    const char* p = static_cast<const char*>(data);
++    while (n > 0) {
++        const auto sent = send(g_sock, p, static_cast<int>(n), kSendFlags);
++        if (sent <= 0) return false;
++        p += sent;
++        n -= static_cast<size_t>(sent);
++    }
++    return true;
++}
++
++bool recv_all(void* data, size_t n, Clock::time_point until) {
++    char* p = static_cast<char*>(data);
++    while (n > 0) {
++        if (!wait_readable(g_sock, until)) return false;
++        const auto got = recv(g_sock, p, static_cast<int>(n), 0);
++        if (got <= 0) return false;
++        p += got;
++        n -= static_cast<size_t>(got);
++    }
++    return true;
++}
++
++// Integers go big-endian.
++void put(std::vector<uint8_t>& b, uint32_t v, int bytes) {
++    for (int i = bytes - 1; i >= 0; i--) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
++}
++uint32_t get(const uint8_t*& p, int bytes) {
++    uint32_t v = 0;
++    for (int i = 0; i < bytes; i++) v = (v << 8) | *p++;
++    return v;
++}
++
++bool send_block(const std::vector<uint8_t>& b) {
++    std::vector<uint8_t> len;
++    put(len, static_cast<uint32_t>(b.size()), 4);
++    return send_all(len.data(), len.size()) && send_all(b.data(), b.size());
++}
++bool recv_block(std::vector<uint8_t>& b, uint32_t max, Clock::time_point until) {
++    uint8_t len[4];
++    if (!recv_all(len, 4, until)) return false;
++    const uint8_t* p = len;
++    const uint32_t n = get(p, 4);
++    if (n > max) return false;
++    b.resize(n);
++    return n == 0 || recv_all(b.data(), n, until);
++}
++
++std::vector<uint8_t> hello(const std::string& version) {
++    std::vector<uint8_t> b;
++    put(b, kMagic, 4);
++    put(b, kProtocol, 4);
++    b.insert(b.end(), version.begin(), version.end());
++    return b;
++}
++
++void start(uint32_t delay) {
++    int one = 1;
++    setsockopt(g_sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
++    g_delay = delay;
++    g_tick = 0;
++    g_local.assign(delay, Input{});  // nothing is pressed in the first `delay` ticks
++    g_hashes.clear();
++}
++
++bool fail(std::string& error, const char* why) {
++    error = why;
++    close();
++    return false;
++}
++
++} // namespace
++
++bool host(uint16_t port, const std::string& version, const Session& s, int timeout_s, std::string& error) {
++    close();
++    if (!startup()) return fail(error, "networking could not be started");
++    if (s.delay < 1 || s.delay > 30) return fail(error, "the delay must be 1 to 30");
++    if (s.save.size() > kMaxSave) return fail(error, "the save file is too large");
++    Socket listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++    if (listener == kNone) return fail(error, "no socket");
++    int one = 1;
++    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
++    sockaddr_in a{};
++    a.sin_family = AF_INET;
++    a.sin_addr.s_addr = htonl(INADDR_ANY);
++    a.sin_port = htons(port);
++    if (bind(listener, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(listener, 1) != 0) {
++        close_socket(listener);
++        return fail(error, "the port cannot be opened (already in use?)");
++    }
++    const auto until = after_ms(timeout_s * 1000);
++    if (wait_readable(listener, until)) g_sock = accept(listener, nullptr, nullptr);
++    close_socket(listener);
++    if (g_sock == kNone) return fail(error, "nobody connected in time");
++
++    std::vector<uint8_t> theirs;
++    const auto shake = after_ms(15000);
++    if (!recv_block(theirs, 256, shake) || theirs != hello(version)) {
++        return fail(error, "the other side is not the same version of this program");
++    }
++    std::vector<uint8_t> b;
++    put(b, s.delay, 1);
++    put(b, s.kirby_speed_enabled, 1);
++    put(b, s.infinite_flight, 1);
++    put(b, s.friendly_fire, 1);
++    put(b, s.kirby_speed_percent, 2);
++    put(b, s.boss_scale, 2);
++    put(b, s.flight_exhaustion, 2);
++    b.insert(b.end(), s.save.begin(), s.save.end());
++    if (!send_block(hello(version)) || !send_block(b)) return fail(error, "the connection dropped");
++    g_host = true;
++    start(s.delay);
++    return true;
++}
++
++bool join(const std::string& address, uint16_t port, const std::string& version, Session& s, int timeout_s,
++          std::string& error) {
++    close();
++    if (!startup()) return fail(error, "networking could not be started");
++    addrinfo hints{};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    addrinfo* found = nullptr;
++    if (getaddrinfo(address.c_str(), std::to_string(port).c_str(), &hints, &found) != 0 || found == nullptr) {
++        return fail(error, "the address was not found");
++    }
++    g_sock = socket(found->ai_family, found->ai_socktype, found->ai_protocol);
++    const bool connected = g_sock != kNone &&
++                           connect(g_sock, found->ai_addr, static_cast<int>(found->ai_addrlen)) == 0;
++    freeaddrinfo(found);
++    if (!connected) return fail(error, "could not connect (is the host waiting, and the port forwarded?)");
++
++    const auto until = after_ms(timeout_s * 1000);
++    std::vector<uint8_t> theirs, b;
++    if (!send_block(hello(version)) || !recv_block(theirs, 256, until) || theirs != hello(version) ||
++        !recv_block(b, kMaxSave + 10, until) || b.size() < 10) {
++        return fail(error, "the host did not answer, or runs a different version");
++    }
++    const uint8_t* p = b.data();
++    s.delay = static_cast<uint8_t>(get(p, 1));
++    s.kirby_speed_enabled = static_cast<uint8_t>(get(p, 1));
++    s.infinite_flight = static_cast<uint8_t>(get(p, 1));
++    s.friendly_fire = static_cast<uint8_t>(get(p, 1));
++    s.kirby_speed_percent = static_cast<uint16_t>(get(p, 2));
++    s.boss_scale = static_cast<uint16_t>(get(p, 2));
++    s.flight_exhaustion = static_cast<uint16_t>(get(p, 2));
++    s.save.assign(b.begin() + 10, b.end());
++    if (s.delay < 1 || s.delay > 30) return fail(error, "the host sent a bad delay");
++    g_host = false;
++    start(s.delay);
++    return true;
++}
++
++bool active() { return g_sock != kNone; }
++bool is_host() { return g_host; }
++
++bool exchange(const Input& local, uint32_t state_hash, Tick& out, int timeout_ms) {
++    if (!active()) return false;
++    std::vector<uint8_t> b;
++    put(b, g_tick, 4);
++    put(b, local.buttons, 2);
++    put(b, static_cast<uint8_t>(local.x), 1);
++    put(b, static_cast<uint8_t>(local.y), 1);
++    put(b, state_hash, 4);
++    if (!send_all(b.data(), b.size())) {
++        close();
++        return false;
++    }
++    g_local.push_back(local);
++    g_hashes.push_back(state_hash);
++
++    // Packet n carries the input for tick n + delay and the hash at tick n.
++    Input remote{};
++    out.desync = false;
++    if (g_tick >= g_delay) {
++        uint8_t in[kPacket];
++        if (!recv_all(in, sizeof(in), after_ms(timeout_ms))) {
++            close();
++            return false;
++        }
++        const uint8_t* p = in;
++        const uint32_t tick = get(p, 4);
++        remote.buttons = static_cast<uint16_t>(get(p, 2));
++        remote.x = static_cast<int8_t>(get(p, 1));
++        remote.y = static_cast<int8_t>(get(p, 1));
++        const uint32_t hash = get(p, 4);
++        if (tick != g_tick - g_delay) {
++            close();
++            return false;
++        }
++        out.desync = hash != g_hashes.front();
++        g_hashes.pop_front();
++    }
++    const Input mine = g_local.front();
++    g_local.pop_front();
++    out.host = g_host ? mine : remote;
++    out.joiner = g_host ? remote : mine;
++    g_tick++;
++    return true;
++}
++
++void close() {
++    if (g_sock != kNone) {
++        close_socket(g_sock);
++        g_sock = kNone;
++    }
++}
++
++} // namespace halberd::netplay
+diff --git a/recomp/src/netplay.hpp b/recomp/src/netplay.hpp
+new file mode 100644
+index 0000000..167650d
+--- /dev/null
++++ b/recomp/src/netplay.hpp
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//
++// Two-player online play: delay-based lockstep over one TCP connection.
++// Both PCs run the game; only controller states cross the network. The host
++// is player 1, the joiner player 2. This file has no SDL or game
++// dependencies, so it can be tested on its own (recomp/tools/netplay_test.cpp).
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace halberd::netplay {
++
++struct Input {
++    uint16_t buttons = 0;
++    int8_t x = 0;
++    int8_t y = 0;
++};
++
++// What the host decides and the joiner copies, so both run the same game.
++struct Session {
++    uint8_t delay = 4;  // game updates between pressing and acting (1-30)
++    uint8_t kirby_speed_enabled = 0;
++    uint8_t infinite_flight = 0;
++    uint8_t friendly_fire = 0;
++    uint16_t kirby_speed_percent = 150;
++    uint16_t boss_scale = 100;
++    uint16_t flight_exhaustion = 100;
++    std::vector<uint8_t> save;  // the host's save file (empty: none yet)
++};
++
++struct Tick {
++    Input host;
++    Input joiner;
++    bool desync = false;  // the two games' state hashes differed
++};
++
++// Both block until the other side is there or timeout_s passes. `version`
++// must match. On failure they return false and fill `error`.
++bool host(uint16_t port, const std::string& version, const Session& session, int timeout_s, std::string& error);
++bool join(const std::string& address, uint16_t port, const std::string& version, Session& session, int timeout_s,
++          std::string& error);
++
++bool active();
++bool is_host();
++
++// Once per game update: sends this PC's input (it takes effect `delay`
++// updates from now) and returns both players' inputs for this update.
++// False, and no longer active, if the other side is gone.
++bool exchange(const Input& local, uint32_t state_hash, Tick& out, int timeout_ms = 10000);
++
++void close();
++
++} // namespace halberd::netplay
+diff --git a/recomp/src/netplay_game.cpp b/recomp/src/netplay_game.cpp
+new file mode 100644
+index 0000000..984a4a0
+--- /dev/null
++++ b/recomp/src/netplay_game.cpp
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//
++// Online play's game side (the network side: netplay.cpp). The host is
++// player 1 and the joiner player 2, through HALBERD's co-op. Once per game
++// update, where the game copies its controllers to its players
++// (func_80003DC0), the two PCs swap inputs and each gives its game the same
++// two controllers.
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <fstream>
++#include <iterator>
++#include <thread>
++
++#include "halberd.hpp"
++#include "netplay.hpp"
++#include "settings.hpp"
++
++namespace {
++
++namespace net = halberd::netplay;
++
++// kirby.us.data.syms.toml
++constexpr uint32_t kRngSeeds = 0x8003E320;  // mathDetRNGSeed, mathRNGSeed
++constexpr uint32_t kKirbyHp = 0x800D6E50;
++constexpr uint32_t kPosX = 0x800E25D0, kPosY = 0x800E2790;  // gEntitiesNextPos{X,Y}Array
++constexpr uint32_t kPlayerControllers = 0x80048F20;        // 0x10 bytes each
++
++struct Held {
++    uint16_t held = 0;
++    int repeat = 0;
++};
++Held g_held[2];
++bool g_desync_reported = false;
++
++uint32_t& word(uint8_t* rdram, uint32_t a) { return *reinterpret_cast<uint32_t*>(rdram + (a & 0x00FFFFFC)); }
++uint16_t& half(uint8_t* rdram, uint32_t a) { return *reinterpret_cast<uint16_t*>(rdram + ((a & 0x00FFFFFF) ^ 2)); }
++uint8_t& byte(uint8_t* rdram, uint32_t a) { return rdram[(a & 0x00FFFFFF) ^ 3]; }
++
++// A fingerprint of game state that must match on both PCs.
++uint32_t state_hash(uint8_t* rdram) {
++    uint32_t h = 2166136261u;
++    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
++    mix(word(rdram, kRngSeeds));
++    mix(word(rdram, kRngSeeds + 4));
++    mix(word(rdram, kKirbyHp));
++    for (uint32_t i = 0; i < 8; i++) {
++        mix(word(rdram, kPosX + 4 * i));
++        mix(word(rdram, kPosY + 4 * i));
++    }
++    return h;
++}
++
++void write_player(uint8_t* rdram, int i) {
++    uint16_t buttons = 0;
++    float x = 0.0f, y = 0.0f;
++    if (!halberd::input_get(i, &buttons, &x, &y)) return;
++    Held& h = g_held[i];
++    const uint16_t pressed = buttons & ~h.held;
++    const uint16_t released = h.held & ~buttons;
++    uint16_t held_long = 0;  // auto-repeat, as co-op's update_pads does it
++    if (buttons != h.held) {
++        held_long = pressed;
++        h.repeat = 15;
++    } else if (--h.repeat <= 0) {
++        held_long = buttons;
++        h.repeat = 4;
++    }
++    h.held = buttons;
++    const uint32_t a = kPlayerControllers + 0x10 * i;
++    half(rdram, a) = buttons;
++    half(rdram, a + 2) = pressed;
++    half(rdram, a + 4) = held_long;
++    half(rdram, a + 6) = released;
++    byte(rdram, a + 8) = static_cast<uint8_t>(static_cast<int8_t>(std::lround(x * 80.0f)));
++    byte(rdram, a + 9) = static_cast<uint8_t>(static_cast<int8_t>(std::lround(y * 80.0f)));
++}
++
++int8_t stick(float v) { return static_cast<int8_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 127.0f)); }
++
++std::filesystem::path save_file() {
++    std::u8string name = halberd::kGameId;
++    name += u8".bin";
++    return halberd::options().data_dir / "saves" / name;
++}
++
++std::vector<uint8_t> read_save() {
++    std::ifstream in(save_file(), std::ios::binary);
++    if (!in) return {};
++    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
++}
++
++} // namespace
++
++bool halberd::netplay_setup(std::string& error) {
++    const Options& opt = options();
++    Settings& s = settings_for_menu();
++    std::error_code ec;
++    std::filesystem::create_directories(save_file().parent_path(), ec);
++    net::Session session;
++
++    if (opt.net_host) {
++        // The first time, start from the solo save.
++        if (!std::filesystem::exists(save_file(), ec)) {
++            const auto solo = default_data_dir() / "saves" / save_file().filename();
++            std::filesystem::copy_file(solo, save_file(), ec);
++        }
++        session.delay = static_cast<uint8_t>(std::clamp(opt.net_delay, 1, 30));
++        session.kirby_speed_enabled = s.kirby_speed_enabled;
++        session.infinite_flight = s.infinite_flight;
++        session.friendly_fire = s.coop_friendly_fire;
++        session.kirby_speed_percent = static_cast<uint16_t>(std::lround(s.kirby_speed * 100.0));
++        session.boss_scale = static_cast<uint16_t>(s.coop_boss_scale);
++        session.flight_exhaustion = static_cast<uint16_t>(s.coop_flight_exhaustion);
++        session.save = read_save();
++        fprintf(stdout, "[halberd] online: waiting up to 10 minutes on TCP port %u\n", opt.net_port);
++        fflush(stdout);
++        if (!net::host(opt.net_port, kVersion, session, 600, error)) return false;
++    } else {
++        // The host may still be starting: keep trying for two minutes.
++        const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
++        while (!net::join(opt.net_join, opt.net_port, kVersion, session, 30, error)) {
++            if (std::chrono::steady_clock::now() >= until) return false;
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++        }
++        // Play on a copy of the host's save. What was here is kept aside, and
++        // librecomp's backup goes too, or it would be loaded for a missing save.
++        const auto kept = std::filesystem::path(save_file()) += ".before-online";
++        std::filesystem::copy_file(save_file(), kept, std::filesystem::copy_options::overwrite_existing, ec);
++        std::filesystem::remove(save_file(), ec);
++        std::filesystem::remove(std::filesystem::path(save_file()) += ".bak", ec);
++        if (!session.save.empty()) {
++            std::ofstream out(save_file(), std::ios::binary);
++            out.write(reinterpret_cast<const char*>(session.save.data()),
++                      static_cast<std::streamsize>(session.save.size()));
++            if (!out) {
++                error = "the host's save could not be written";
++                net::close();
++                return false;
++            }
++        }
++    }
++
++    s.coop = true;
++    s.kirby_speed_enabled = session.kirby_speed_enabled != 0;
++    s.infinite_flight = session.infinite_flight != 0;
++    s.coop_friendly_fire = session.friendly_fire != 0;
++    s.kirby_speed = session.kirby_speed_percent / 100.0;
++    s.coop_boss_scale = session.boss_scale;
++    s.coop_flight_exhaustion = session.flight_exhaustion;
++    fprintf(stdout, "[halberd] online: connected, you are player %d, delay %d\n", opt.net_host ? 1 : 2,
++            session.delay);
++    fflush(stdout);
++    return true;
++}
++
++void halberd::netplay_around_players(uint8_t* rdram, recomp_context* ctx, recomp_func_t* original) {
++    input_sync_game_ports(rdram, ctx);
++    original(rdram, ctx);
++    if (!net::active()) return;
++
++    uint16_t buttons = 0;
++    float x = 0.0f, y = 0.0f;
++    input_net_local(&buttons, &x, &y);
++    net::Tick tick;
++    if (!net::exchange({buttons, stick(x), stick(y)}, state_hash(rdram), tick, 30000)) {
++        fprintf(stdout, "[halberd] online: the other player is gone; playing on alone\n");
++        fflush(stdout);
++        return;
++    }
++    input_net_set(0, tick.host.buttons, tick.host.x / 127.0f, tick.host.y / 127.0f);
++    input_net_set(1, tick.joiner.buttons, tick.joiner.x / 127.0f, tick.joiner.y / 127.0f);
++    write_player(rdram, 0);
++    write_player(rdram, 1);
++    if (tick.desync && !g_desync_reported) {
++        g_desync_reported = true;
++        fprintf(stdout, "[halberd] online: DESYNC - the two games no longer match; restart both\n");
++        fflush(stdout);
++    }
++}
+diff --git a/recomp/tools/netplay_test.cpp b/recomp/tools/netplay_test.cpp
+new file mode 100644
+index 0000000..fa86d78
+--- /dev/null
++++ b/recomp/tools/netplay_test.cpp
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Netplay self-test: netplay_test host | join. Run one of each.
++//   g++ -std=c++20 -Irecomp/src recomp/tools/netplay_test.cpp recomp/src/netplay.cpp -o netplay_test
++#include <chrono>
++#include <cstdio>
++#include <string>
++#include <thread>
++
++#include "netplay.hpp"
++
++using namespace halberd::netplay;
++
++int main(int argc, char** argv) {
++    const bool hosting = argc > 1 && std::string(argv[1]) == "host";
++    const std::string version = argc > 2 ? argv[2] : "test";
++    Session s;
++    std::string err;
++    if (hosting) {
++        s.delay = 3;
++        s.boss_scale = 250;
++        s.save = {1, 2, 3, 4};
++        if (!host(47999, version, s, 10, err)) return std::printf("host: %s\n", err.c_str()), 1;
++    } else {
++        std::this_thread::sleep_for(std::chrono::milliseconds(300));
++        if (!join("127.0.0.1", 47999, version, s, 10, err)) return std::printf("join: %s\n", err.c_str()), 1;
++        if (s.delay != 3 || s.boss_scale != 250 || s.save != std::vector<uint8_t>{1, 2, 3, 4}) {
++            return std::printf("join: session was not copied\n"), 1;
++        }
++    }
++    constexpr int kTicks = 2000;
++    int desyncs = 0, first_desync = -1;
++    for (int t = 0; t < kTicks; t++) {
++        Input mine{static_cast<uint16_t>(t + (hosting ? 1000 : 5000)), static_cast<int8_t>(hosting ? -80 : 80), 0};
++        // the joiner's "game" goes wrong at tick 1500, to check it is noticed
++        const uint32_t hash = static_cast<uint32_t>(t) * 31 + (!hosting && t >= 1500 ? 1 : 0);
++        Tick out;
++        if (!exchange(mine, hash, out)) return std::printf("lost at tick %d\n", t), 1;
++        const uint16_t h = t < 3 ? 0 : static_cast<uint16_t>(t - 3 + 1000);
++        const uint16_t j = t < 3 ? 0 : static_cast<uint16_t>(t - 3 + 5000);
++        const int hx = t < 3 ? 0 : -80;
++        if (out.host.buttons != h || out.joiner.buttons != j || out.host.x != hx) {
++            return std::printf("wrong input at tick %d\n", t), 1;
++        }
++        if (out.desync) {
++            desyncs++;
++            if (first_desync < 0) first_desync = t;
++        }
++    }
++    std::printf("%s: %d ticks ok, desync first seen at tick %d (%d ticks)\n", hosting ? "host" : "join", kTicks,
++                first_desync, desyncs);
++    // the peer may still be reading its last packets
++    std::this_thread::sleep_for(std::chrono::milliseconds(300));
++    close();
++    return 0;
++}
