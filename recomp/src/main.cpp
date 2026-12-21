@@ -13,6 +13,7 @@
 // does the per-platform window handle in native_window_handle().
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -163,6 +164,20 @@ bool parse_args(int argc, char** argv, int& exit_now) {
             const char* v = need_value("--quit-after-frames");
             if (v == nullptr) return false;
             opt.quit_after_frames = std::strtoull(v, nullptr, 10);
+        } else if (a == "--host") {
+            opt.net_host = true;
+            if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
+                opt.net_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+            }
+        } else if (a == "--join") {
+            if (i + 1 < argc) opt.net_join = argv[++i];
+            const auto colon = opt.net_join.rfind(':');
+            if (colon != std::string::npos) {
+                opt.net_port = static_cast<uint16_t>(std::atoi(opt.net_join.c_str() + colon + 1));
+                opt.net_join.resize(colon);
+            }
+        } else if (a == "--net-delay") {
+            if (i + 1 < argc) opt.net_delay = std::atoi(argv[++i]);
         } else if (a == "--data-dir") {
             const char* v = need_value("--data-dir");
             if (v == nullptr) return false;
@@ -203,6 +218,9 @@ bool parse_args(int argc, char** argv, int& exit_now) {
     }
     if (opt.data_dir.empty()) {
         opt.data_dir = halberd::default_data_dir();
+        // Online play keeps its own saves and settings, apart from solo play's.
+        if (opt.net_host) opt.data_dir /= "netplay-host";
+        if (!opt.net_join.empty()) opt.data_dir /= "netplay-join";
     }
     if (opt.settings_path.empty()) {
         opt.settings_path = opt.data_dir / "settings.toml";
@@ -1368,6 +1386,15 @@ int main(int argc, char** argv) {
     } else {
         fprintf(stdout, "[halberd] renderer test: no ROM, no game; %.1f s of pre-boot frames\n",
                 opt.renderer_test_seconds);
+    }
+
+    if (g_game_pending && (opt.net_host || !opt.net_join.empty())) {
+        std::string net_why;
+        if (!halberd::netplay_setup(net_why)) {
+            fprintf(stderr, "halberd-recomp: online play: %s\n", net_why.c_str());
+            halberd::show_error("Online play could not start.\n\n" + net_why);
+            return 4;
+        }
     }
 
     halberd::input_init();

@@ -40,6 +40,7 @@
 
 #include "halberd.hpp"
 #include "menu.hpp"
+#include "netplay.hpp"
 #include "settings.hpp"
 
 namespace {
@@ -64,6 +65,9 @@ struct Snapshot {
 };
 std::mutex g_snapshot_mutex;
 std::array<Snapshot, kPorts> g_snapshot;
+// Online play, both guarded by g_snapshot_mutex.
+Snapshot g_net_local;
+std::array<Snapshot, kPorts> g_net;
 
 std::atomic<uint64_t> g_game_frames{0};
 
@@ -170,6 +174,7 @@ void sync_game_ports(uint8_t* rdram) {
 // count too (an older menu wrote connected_ports = 2, which shut players
 // 3-4 out of co-op).
 int connected_mask() {
+    if (halberd::netplay::active()) return 0b11;  // the same two players on both PCs
     const int fixed = halberd::settings().connected_ports;
     std::lock_guard lock{g_pads_mutex};
     int now = in_use_mask_locked();
@@ -505,7 +510,33 @@ void halberd::input_poll() {
     }
 
     std::lock_guard lock{g_snapshot_mutex};
+    if (halberd::netplay::active()) {
+        // Any local device plays this PC's Kirby; the game sees the agreed inputs.
+        Snapshot mine;
+        for (const Snapshot& p : snap) {
+            mine.buttons |= p.buttons;
+            if (std::fabs(p.x) > std::fabs(mine.x)) mine.x = p.x;
+            if (std::fabs(p.y) > std::fabs(mine.y)) mine.y = p.y;
+        }
+        g_net_local = mine;
+        g_snapshot = g_net;
+        return;
+    }
     g_snapshot = snap;
+}
+
+void halberd::input_net_local(uint16_t* buttons, float* x, float* y) {
+    std::lock_guard lock{g_snapshot_mutex};
+    *buttons = g_net_local.buttons;
+    *x = g_net_local.x;
+    *y = g_net_local.y;
+}
+
+void halberd::input_net_set(int player, uint16_t buttons, float x, float y) {
+    if (player < 0 || player >= kPorts) return;
+    std::lock_guard lock{g_snapshot_mutex};
+    g_net[player] = {buttons, x, y};
+    g_snapshot[player] = g_net[player];
 }
 
 namespace {
@@ -574,6 +605,10 @@ bool halberd::input_get(int controller_num, uint16_t* buttons, float* x, float* 
 
 void halberd::input_set_rumble(int controller_num, bool on) {
     controller_num = player_port(controller_num);
+    if (netplay::active()) {  // this PC's player rumbles this PC's first port
+        if (controller_num != (netplay::is_host() ? 0 : 1)) return;
+        controller_num = settings().keyboard_port == 1 ? 1 : 0;  // (the first controller)
+    }
     const double strength = settings().rumble / 100.0;
     std::lock_guard lock{g_pads_mutex};
     for (Pad& pad : g_pads) {

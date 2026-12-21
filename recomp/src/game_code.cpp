@@ -213,7 +213,6 @@ constexpr EntryHook kEntryHooks[] = {
     {"dma_overlay_load", hook_dma_overlay_load},
     {"game_tick", hook_test_attach},  // HALBERD_TEST_* aids (test_aids.cpp)
     {"func_800F61A0", halberd::coop_frame},  // a level frame, before its objects update (coop.cpp)
-    {"func_80003DC0", halberd::input_sync_game_ports},  // the game's players from its ports, each frame (input.cpp)
     {"func_80170D88_ovl3", hook_infinite_flight},       // puffed-up Kirby, each frame (above)
     {"fatal_printf", hook_fatal_printf},  // (above)
     {"func_80000510", halberd::achievements_frame},  // gtlMain's stack check: once per game update (achievements.cpp)
@@ -238,6 +237,8 @@ void around_cutscene(uint8_t* rdram, recomp_context* ctx, recomp_func_t* origina
     halberd::set_cutscene_playing(false);
 }
 constexpr Wrap kWraps[] = {
+    // the game's players from its ports, each frame (input.cpp, netplay_game.cpp)
+    {"func_80003DC0", nullptr, halberd::netplay_around_players},
     {"func_80154D60_ovl6", nullptr, around_cutscene},  // a cutscene plays
     {"func_80159A54_ovl4", halberd_test_warp_world, nullptr},  // HALBERD_WARP
     {"func_8015531C_ovl4", halberd_test_warp_level, nullptr},

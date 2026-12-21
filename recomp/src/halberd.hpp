@@ -45,11 +45,22 @@ namespace halberd {
         uint64_t quit_after_frames = 0;                 // --quit-after-frames / HALBERD_QUIT_AFTER_FRAMES
         std::optional<bool> fullscreen;                 // --fullscreen / --windowed (else settings.toml)
         std::filesystem::path settings_path;            // --settings (else <data dir>/settings.toml)
+        bool net_host = false;                          // --host [PORT]
+        std::string net_join;                           // --join ADDRESS[:PORT]
+        uint16_t net_port = 7464;
+        int net_delay = 4;                              // --net-delay (host only)
     };
 
     Options& options();
     std::filesystem::path executable_dir();
     std::filesystem::path default_data_dir();
+
+    // ------------------------------------------------------------ netplay_game.cpp
+    // Connects, and makes both PCs' settings and saves the same. Main thread,
+    // after the game code is built, before it starts.
+    bool netplay_setup(std::string& error);
+    // In place of func_80003DC0 (a Wrap in game_code.cpp).
+    void netplay_around_players(uint8_t* rdram, recomp_context* ctx, recomp_func_t* original);
 
     // ------------------------------------------------------------ rom_picker.cpp
     // Message boxes for a player who started the program by double-clicking.
@@ -260,6 +271,10 @@ namespace halberd {
     bool input_get_player(int player, uint16_t* buttons, float* x, float* y);
     // A port's buttons whether or not the game counts it (co-op's log).
     uint16_t input_port_buttons(int port);
+    // Online play (netplay_game.cpp): this PC's controls, all ports merged,
+    // and the inputs both PCs agreed on, which the game is given instead.
+    void input_net_local(uint16_t* buttons, float* x, float* y);
+    void input_net_set(int player, uint16_t buttons, float x, float y);
     // VIs counted by input_on_vi (the clock of the scripted inputs).
     uint64_t input_game_frames();
 

@@ -252,6 +252,8 @@ add_executable(halberd-recomp
     src/frame_margins.cpp
     src/menu_widescreen.cpp
     src/input.cpp
+    src/netplay.cpp
+    src/netplay_game.cpp
     src/input_script.cpp
     src/test_aids.cpp
     src/rom_picker.cpp
@@ -528,4 +530,8 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
             DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/dist/halberd-recomp.png"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps")
+endif()
+
+if (WIN32)
+    target_link_libraries(halberd-recomp PRIVATE ws2_32)  # src/netplay.cpp
 endif()
